@@ -7,11 +7,12 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
+# helper function to find a free port
+# avoids errors from ports already being in use
 def find_free_port() -> str:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return str(s.getsockname()[1])
-
 
 def format_bytes(num_bytes: int) -> str:
     if num_bytes >= 1024 * 1024:
@@ -20,8 +21,7 @@ def format_bytes(num_bytes: int) -> str:
         return f"{num_bytes // 1024}KB"
     return f"{num_bytes}B"
 
-
-# Broadcast `tensor` from `src` to all ranks using a binomial tree.
+# Broadcast tensor from src to all ranks using a binomial tree.
 def binomial_tree_broadcast(tensor: torch.Tensor, src: int = 0) -> None:
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -122,7 +122,7 @@ def run_experiment(world_size: int, msg_sizes: list[int], port: str | None = Non
     )
     return out_queue.get()
 
-
+# plot results for test w/ varied msg size and fixed world size
 def plot_varying_message_size(
     size_results: dict[int, float],
     world_size: int,
@@ -155,7 +155,7 @@ def plot_varying_message_size(
     plt.close(fig)
     print(f"Saved plot to {output_path}")
 
-
+# plot results for test w/ varies world size and fixed msg size
 def plot_varying_world_size(
     rank_results: dict[int, float],
     msg_size: int,
@@ -191,6 +191,7 @@ if __name__ == "__main__":
     print(f"Tests with fixed world_size={ws}")
     for sz, sec in size_results.items():
         print(f"{format_bytes(sz):>6} ({sz:>8} B) : {sec * 1e3:.3f} ms")
+    # plot output
     plot_varying_message_size(size_results, world_size=ws)
 
     # tests with fixed message size and varied world_size
@@ -202,4 +203,5 @@ if __name__ == "__main__":
         _, res = run_experiment(world_size=w, msg_sizes=[fixed_size])
         rank_results[w] = res[fixed_size]
         print(f"world_size={w:>2} : {res[fixed_size] * 1e3:.3f} ms")
+    # plot output
     plot_varying_world_size(rank_results, msg_size=fixed_size)
