@@ -34,8 +34,69 @@ def ring_allgather(output: torch.Tensor) -> None:
         send_req.wait()
 
 
+# AllGather using recursive doubling.
+# In step k (distance d = 2^k) each rank swaps everything it has gathered so far
+# with partner rank ^ d, so the gathered block doubles every step: log2(p) steps.
+#
+# Non-power-of-two world sizes: let p2 = largest power of two <= p and
+# r = p - p2. The r "extra" ranks (rank >= p2) first hand their chunk to
+# rank - p2, the p2 "core" ranks run recursive doubling (each core rank v < r
+# carries chunk v + p2 along with chunk v), then core ranks send the finished
+# result back to their extra rank.
+def recursive_doubling_allgather(output: torch.Tensor) -> None:
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    if world_size == 1:
+        return
+
+    chunk = output.numel() // world_size
+    p2 = 1 << (world_size.bit_length() - 1)
+    r = world_size - p2
+
+    def chunk_slices(start: int, count: int) -> list[torch.Tensor]:
+        # Chunks held by core ranks [start, start+count): their own chunks plus
+        # the chunks of their extra ranks. Both are contiguous ranges.
+        slices = [output[start * chunk:(start + count) * chunk]]
+        extra_hi = min(start + count, r)
+        if start < extra_hi:
+            slices.append(output[(start + p2) * chunk:(extra_hi + p2) * chunk])
+        return slices
+
+    # Extra ranks: hand chunk to core partner, then wait for the full result
+    if rank >= p2:
+        core = rank - p2
+        dist.isend(output[rank * chunk:(rank + 1) * chunk], dst=core, tag=0).wait()
+        dist.irecv(output, src=core, tag=1).wait()
+        return
+
+    if rank < r:
+        extra = rank + p2
+        dist.irecv(output[extra * chunk:(extra + 1) * chunk], src=extra, tag=0).wait()
+
+    # Recursive doubling among the p2 core ranks
+    d = 1
+    step = 0
+    while d < p2:
+        partner = rank ^ d
+        my_start = rank & ~(d - 1)  # start of the block of core ranks I hold
+        partner_start = partner & ~(d - 1)
+        reqs = []
+        for i, s in enumerate(chunk_slices(my_start, d)):
+            reqs.append(dist.isend(s, dst=partner, tag=2 + 2 * step + i))
+        for i, s in enumerate(chunk_slices(partner_start, d)):
+            reqs.append(dist.irecv(s, src=partner, tag=2 + 2 * step + i))
+        for req in reqs:
+            req.wait()
+        d <<= 1
+        step += 1
+
+    if rank < r:
+        dist.isend(output, dst=rank + p2, tag=1).wait()
+
+
 ALGORITHMS = {
     "Ring": ring_allgather,
+    "Recursive Doubling": recursive_doubling_allgather,
 }
 
 
