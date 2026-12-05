@@ -4,6 +4,7 @@ import matplotlib.pyplot as plt
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import math
 
 from broadcasts import find_free_port, format_bytes
 
@@ -94,9 +95,80 @@ def recursive_doubling_allgather(output: torch.Tensor) -> None:
         dist.isend(output, dst=rank + p2, tag=1).wait()
 
 
+# AllGather using swing algorithm
+def swing_allgather(output: torch.Tensor) -> None:
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    if world_size == 1:
+        return
+
+    chunks = output.chunk(world_size)
+
+    # Gets the chunks that will be received; see formula for swing allgather
+    # https://www.youtube.com/watch?v=mu4mS5idI-c - should implement this
+    def chunk_slices(start: int, a_steps: int, l_steps: int) -> None:
+        if l_steps == 0:
+            to_rec.append(start)
+            return
+        else:
+            x = 0
+            count = 0
+            while x <= a_steps:
+                count += (-2) ** x
+                x += 1
+            if start % 2 == 0:
+                chunk_slices((start + count) % world_size, a_steps + 1, l_steps - 1)
+            else:
+                chunk_slices((start - count) % world_size, a_steps + 1, l_steps - 1)
+            return
+
+    # Core
+    step = 1
+    to_send = [rank]
+    to_rec = []
+    while step <= math.log(world_size,2):
+        st = round(math.log(world_size,2) - step)
+        p_st = 0;
+        x = 0
+
+        #Clear to_rec for chunk_slices later
+        to_rec.clear()
+
+        #Calculate partner node according to swing allgather algorithm
+        while x <= st:
+            p_st += (-2) ** x
+            x += 1
+        partner = -1
+        if rank % 2 == 0:
+            partner = (rank + p_st) % world_size
+        else:
+            partner = (rank - p_st) % world_size
+
+        #Gets the chunks that will be received (in theory; likely currently bugged, see below comment)
+        chunk_slices(partner, st, step)
+
+        for i, s in enumerate(to_send):
+            #Currently having an issue where to_send and to_rec are different lengths, should be same length
+            #Needs to be done in one loop (instead of two) to avoid deadlock; see allgather ring above
+            #print(f"\n{i}:{s}:{len(to_rec)}")
+            #print(f"\n{rank}: Sending {s} to {partner}, receiving {to_rec[i]} from {partner}")
+            send_req = (dist.isend(chunks[s], dst=partner, tag=2 + 2 * step + i))
+            rec_req = (dist.irecv(chunks[to_rec[i]], src=partner, tag=2 + 2 * step + i))
+            rec_req.wait()  # must have this chunk before forwarding it next step
+            send_req.wait()
+
+        #to_send becomes to_receive, plus the node's own chunk (rank)
+        to_send = [rank]
+        for r in to_rec:
+            to_send.append(r)
+        #next step
+        step += 1
+
+
 ALGORITHMS = {
     "Ring": ring_allgather,
     "Recursive Doubling": recursive_doubling_allgather,
+    "Swing": swing_allgather,
 }
 
 
