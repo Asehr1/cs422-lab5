@@ -167,7 +167,7 @@ def run_experiment(
 def plot_varying_message_size(
     results_by_algo: dict[str, dict[int, float]],
     world_size: int,
-    output_path: str = "msg_size_vs_time.png",
+    output_path: str = "broadcast_msg_size_vs_time.png",
     log_y: bool = False,
 ) -> None:
     fig, ax = plt.subplots(figsize=(8, 5))
@@ -209,7 +209,7 @@ def plot_varying_message_size(
 def plot_varying_world_size(
     results_by_algo: dict[str, dict[int, float]],
     msg_size: int,
-    output_path: str = "rank_vs_time.png",
+    output_path: str = "broadcast_rank_vs_time.png",
 ) -> None:
     fig, ax = plt.subplots(figsize=(8, 5))
     markers = ["o", "s", "^", "D"]
