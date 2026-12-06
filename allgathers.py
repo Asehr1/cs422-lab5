@@ -117,9 +117,11 @@ def swing_allgather(output: torch.Tensor) -> None:
                 count += (-2) ** x
                 x += 1
             if start % 2 == 0:
-                chunk_slices((start + count) % world_size, a_steps + 1, l_steps - 1)
+                chunk_slices((start + count) % world_size, a_steps, l_steps - 1)
+                chunk_slices(start, a_steps, l_steps - 1)
             else:
-                chunk_slices((start - count) % world_size, a_steps + 1, l_steps - 1)
+                chunk_slices((start - count) % world_size, a_steps, l_steps - 1)
+                chunk_slices(start, a_steps, l_steps - 1)
             return
 
     # Core
@@ -131,10 +133,8 @@ def swing_allgather(output: torch.Tensor) -> None:
         p_st = 0;
         x = 0
 
-        #Clear to_rec for chunk_slices later
-        to_rec.clear()
-
         #Calculate partner node according to swing allgather algorithm
+        #This may also be the bugged part (partner calculation); is my math wrong?
         while x <= st:
             p_st += (-2) ** x
             x += 1
@@ -144,21 +144,33 @@ def swing_allgather(output: torch.Tensor) -> None:
         else:
             partner = (rank - p_st) % world_size
 
-        #Gets the chunks that will be received (in theory; likely currently bugged, see below comment)
-        chunk_slices(partner, st, step)
+        #if rank == 0 or rank == 1:
+            #print(f"{rank} {st} {p_st}")
 
+        #Gets the chunks that will be received (in theory; likely currently bugged, see below comment)
+        if step < 3:
+            # Clear to_rec for chunk_slices
+            to_rec.clear()
+            chunk_slices(partner, round(math.log(world_size,2) - 1), step - 1)
+        else:
+            for i in range(world_size):
+                if i not in to_send:
+                    to_rec.insert(0, i)
+
+        to_rec.sort()
+        to_send.sort()
         for i, s in enumerate(to_send):
-            #Currently having an issue where to_send and to_rec are different lengths, should be same length
             #Needs to be done in one loop (instead of two) to avoid deadlock; see allgather ring above
             #print(f"\n{i}:{s}:{len(to_rec)}")
-            #print(f"\n{rank}: Sending {s} to {partner}, receiving {to_rec[i]} from {partner}")
+            #if rank == 0 or rank == 1 or rank == 2:
+                #print(f"\n{rank}: Sending {s} to {partner}, receiving {to_rec[i]} from {partner} - ")
+                #for j in to_rec:
+                    #print(f"{j} ")
             send_req = (dist.isend(chunks[s], dst=partner, tag=2 + 2 * step + i))
             rec_req = (dist.irecv(chunks[to_rec[i]], src=partner, tag=2 + 2 * step + i))
             rec_req.wait()  # must have this chunk before forwarding it next step
             send_req.wait()
 
-        #to_send becomes to_receive, plus the node's own chunk (rank)
-        to_send = [rank]
         for r in to_rec:
             to_send.append(r)
         #next step
