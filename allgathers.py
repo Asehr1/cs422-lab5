@@ -4,7 +4,6 @@ import matplotlib.pyplot as plt
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-import math
 
 from broadcasts import find_free_port, format_bytes
 
@@ -103,76 +102,49 @@ def swing_allgather(output: torch.Tensor) -> None:
         return
 
     chunks = output.chunk(world_size)
-
-    # Gets the chunks that will be received; see formula for swing allgather
-    # https://www.youtube.com/watch?v=mu4mS5idI-c - should implement this
-    def chunk_slices(start: int, a_steps: int, l_steps: int) -> None:
-        if l_steps == 0:
-            to_rec.append(start)
-            return
-        else:
-            x = 0
-            count = 0
-            while x <= a_steps:
-                count += (-2) ** x
-                x += 1
-            if start % 2 == 0:
-                chunk_slices((start + count) % world_size, a_steps, l_steps - 1)
-                chunk_slices(start, a_steps, l_steps - 1)
-            else:
-                chunk_slices((start - count) % world_size, a_steps, l_steps - 1)
-                chunk_slices(start, a_steps, l_steps - 1)
-            return
+    chunk_size = chunks[0].numel()
 
     # Core
+    steps = (world_size - 1).bit_length()
+    held = [{r} for r in range(world_size)]
     step = 1
     to_send = [rank]
     to_rec = []
-    while step <= math.log(world_size,2):
-        st = round(math.log(world_size,2) - step)
-        p_st = 0;
-        x = 0
+    while step <= steps:
+        st = steps - step
+        p_st = sum((-2) ** x for x in range(st + 1))
 
         #Calculate partner node according to swing allgather algorithm
-        #This may also be the bugged part (partner calculation); is my math wrong?
-        while x <= st:
-            p_st += (-2) ** x
-            x += 1
-        partner = -1
-        if rank % 2 == 0:
-            partner = (rank + p_st) % world_size
-        else:
-            partner = (rank - p_st) % world_size
+        partners = [
+            (r + p_st if r % 2 == 0 else r - p_st) % world_size
+            for r in range(world_size)
+        ]
+        partner = partners[rank]
 
         #if rank == 0 or rank == 1:
             #print(f"{rank} {st} {p_st}")
 
-        #Gets the chunks that will be received (in theory; likely currently bugged, see below comment)
-        if step < 3:
-            # Clear to_rec for chunk_slices
-            to_rec.clear()
-            chunk_slices(partner, round(math.log(world_size,2) - 1), step - 1)
-        else:
-            for i in range(world_size):
-                if i not in to_send:
-                    to_rec.insert(0, i)
+        # Gets the chunks that will be received from the partner's known blocks.
+        to_send = sorted(held[rank])
+        to_rec = sorted(held[partner] - held[rank])
+        send_chunks = sorted(set(to_send) - held[partner])
+        if len(send_chunks) != len(to_rec):
+            raise RuntimeError("Swing AllGather partners have unequal chunk counts")
 
-        to_rec.sort()
-        to_send.sort()
-        for i, s in enumerate(to_send):
-            #Needs to be done in one loop (instead of two) to avoid deadlock; see allgather ring above
-            #print(f"\n{i}:{s}:{len(to_rec)}")
-            #if rank == 0 or rank == 1 or rank == 2:
-                #print(f"\n{rank}: Sending {s} to {partner}, receiving {to_rec[i]} from {partner} - ")
-                #for j in to_rec:
-                    #print(f"{j} ")
-            send_req = (dist.isend(chunks[s], dst=partner, tag=2 + 2 * step + i))
-            rec_req = (dist.irecv(chunks[to_rec[i]], src=partner, tag=2 + 2 * step + i))
-            rec_req.wait()  # must have this chunk before forwarding it next step
-            send_req.wait()
+        send_buffer = torch.cat([chunks[s] for s in send_chunks])
+        recv_buffer = output.new_empty(len(to_rec) * chunk_size)
+        tag = 2 + 2 * step
 
-        for r in to_rec:
-            to_send.append(r)
+        #Needs to be done in one loop (instead of two) to avoid deadlock; see allgather ring above
+        send_req = dist.isend(send_buffer, dst=partner, tag=tag)
+        rec_req = dist.irecv(recv_buffer, src=partner, tag=tag)
+        rec_req.wait()  # must have this chunk before forwarding it next step
+        send_req.wait()
+
+        for i, r in enumerate(to_rec):
+            chunks[r].copy_(recv_buffer[i * chunk_size:(i + 1) * chunk_size])
+
+        held = [held[r] | held[partners[r]] for r in range(world_size)]
         #next step
         step += 1
 
